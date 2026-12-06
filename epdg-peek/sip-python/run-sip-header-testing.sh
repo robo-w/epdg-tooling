@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/dash
 set -eu -o pipefail
 
 FMT_CYAN='\033[1;36m'
@@ -21,4 +21,4 @@ echo "\n${FMT_CYAN}Running SIP sender...${FMT_RESET}"
 echo "  Target: '$1'"
 
 ${SIP_SENDER_CMD} --method INVITE 2>> "${LOG_FILE}"
-
+# ${SIP_SENDER_CMD} --method OPTIONS 2>> "${LOG_FILE}"

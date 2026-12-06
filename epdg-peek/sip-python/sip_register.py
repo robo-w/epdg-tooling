@@ -124,7 +124,7 @@ def build_register_request(target: SipTarget, args: argparse.Namespace, auth_sta
         "Supported: sec-agree",
         f"User-Agent: PythonSipRegister/42.0{user_agent_suffix}",
         f"P-Access-Network-Info: IEEE-802.11;i-wlan-node-id={secrets.token_hex(6)}",
-        # f"Cellular-Network-Info: 3GPP-GERAN;cgi-3gpp={mcc}{mnc}{secrets.token_hex(6)};cell-info-age=42",
+        # f"Cellular-Network-Info: 3GPP-GERAN;cgi-3gpp={mcc}{mnc}{secrets.token_hex(6)};cell-info-age=79",
     ]
 
     if args.cipher == "suppress-header":
@@ -241,29 +241,47 @@ def handle_sip_response(response_str: str, auth_state: dict, auth_file: str) -> 
 
     security_server_header = get_sip_header(response_str, "Security-Server")
     if security_server_header:
-        print("Received Security-Server header. Updating auth state.", file=sys.stderr)
-        # Example: Security-Server: ipsec-3gpp;prot=esp;mod=trans;spi-c=1234;spi-s=1235;port-c=9800;port-s=9900;alg=hmac-sha-1-96;ealg=aes-cbc
-        spi_c_match = re.search(r'spi-c[ ]?=[ ]?(\d+)', security_server_header)
-        spi_s_match = re.search(r'spi-s[ ]?=[ ]?(\d+)', security_server_header)
-        port_c_match = re.search(r'port-c[ ]?=[ ]?(\d+)', security_server_header)
-        port_s_match = re.search(r'port-s[ ]?=[ ]?(\d+)', security_server_header)
-        alg_match = re.search(r';[ ]?alg[ ]?=[ ]?([a-zA-Z0-9-]+)', security_server_header)
-        ealg_match = re.search(r';[ ]?ealg[ ]?=[ ]?([a-zA-Z0-9-]+)', security_server_header)
-        qop_match = re.search(r'qop[ ]?=[ ]?"([a-zA-Z]+)"', security_server_header)
-        if spi_c_match and spi_s_match and port_c_match and port_s_match and alg_match and ealg_match:
-            auth_state["ipsec-server"] = {
-                "spi-c": int(spi_c_match.group(1)),
-                "spi-s": int(spi_s_match.group(1)),
-                "port-c": int(port_c_match.group(1)),
-                "port-s": int(port_s_match.group(1)),
-                "alg": alg_match.group(1),
-                "ealg": ealg_match.group(1),
-                "full-content": security_server_header
-            }
-            if qop_match:
-                auth_state["ipsec-server"]["qop"] = qop_match.group(1)
+        security_server_content = next(
+            (
+                content.strip()
+                for content in security_server_header.split(",")
+                if re.search(r"spi-c[ ]?=[ ]?\d+", content)
+                   and re.search(r"spi-s[ ]?=[ ]?\d+", content)
+            ),
+            None,
+        )
+        if security_server_content:
+            print("Received Security-Server entry with SPI values. Updating auth state.", file=sys.stderr)
+            # Example: Security-Server: ipsec-3gpp;prot=esp;mod=trans;spi-c=1234;spi-s=1235;port-c=9800;port-s=9900;alg=hmac-sha-1-96;ealg=aes-cbc
+            spi_c_match = re.search(r'spi-c[ ]?=[ ]?(\d+)', security_server_content)
+            spi_s_match = re.search(r'spi-s[ ]?=[ ]?(\d+)', security_server_content)
+            port_c_match = re.search(r'port-c[ ]?=[ ]?(\d+)', security_server_content)
+            port_s_match = re.search(r'port-s[ ]?=[ ]?(\d+)', security_server_content)
+            alg_match = re.search(r';[ ]?alg[ ]?=[ ]?([a-zA-Z0-9-]+)', security_server_content)
+            ealg_match = re.search(r';[ ]?ealg[ ]?=[ ]?([a-zA-Z0-9-]+)', security_server_content)
+            qop_match = re.search(r'qop[ ]?=[ ]?"([a-zA-Z]+)"', security_server_content)
+
+            if ealg_match:
+                encr_alg = ealg_match.group(1)
+            else:
+                encr_alg = E_NULL
+
+            if spi_c_match and spi_s_match and port_c_match and port_s_match and alg_match and encr_alg:
+                auth_state["ipsec-server"] = {
+                    "spi-c": int(spi_c_match.group(1)),
+                    "spi-s": int(spi_s_match.group(1)),
+                    "port-c": int(port_c_match.group(1)),
+                    "port-s": int(port_s_match.group(1)),
+                    "alg": alg_match.group(1),
+                    "ealg": encr_alg,
+                    "full-content": security_server_header
+                }
+                if qop_match:
+                    auth_state["ipsec-server"]["qop"] = qop_match.group(1)
+            else:
+                print("No Security-Server entry with required parameters to parse.", file=sys.stderr)
         else:
-            print("No Security-Server header to parse.", file=sys.stderr)
+            print("No Security-Server entry containing both spi-c and spi-s found.", file=sys.stderr)
 
     auth_state["registration"] = auth_state.get("registration", {})
     p_associated_uri_header = get_sip_header(response_str, "P-Associated-URI")

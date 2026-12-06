@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/dash
 set -eu -o pipefail
 
 FMT_RED='\033[1;31m'

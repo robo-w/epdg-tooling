@@ -108,8 +108,8 @@ read_usim_properties() {
 
   # MSISDN is informational only, and not present on all SIM cards.
   # It is NOT used in any later configuration steps.
-  INFO_MSISDN=$(grep "MSISDN" "${PYSIM_IMSI_LOG}" | \
-    sed -e 's/  MSISDN //')
+  INFO_MSISDN=$(grep "MSISDN: " "${PYSIM_IMSI_LOG}" | \
+    sed -e 's/MSISDN: //')
 
   echo "  IMSI: ${EPDG_IMSI}"
   echo "${FMT_GREEN}   MCC: ${PARSED_MCC}${FMT_RESET}"
@@ -131,13 +131,19 @@ read_usim_properties() {
 
   if [ -z ${PINNED_MNC+x} ] || [ -z "${PINNED_MNC}" ]; then
     export EPDG_MNC="${PARSED_MNC}"
-  elif echo "${PINNED_MNC}" | grep -qE '^[0-9]{2}$'; then
+  elif echo "${PINNED_MNC}" | grep -qE '^[0-9]{2,3}$'; then
     export EPDG_MNC="${PINNED_MNC}"
     echo "\n${FMT_YELLOW}  Using pinned MNC: ${EPDG_MNC}${FMT_RESET}"
     echo "${PINNED_MNC}" > /root/mnc.txt
   else
-    echo "\n${FMT_RED}ERROR: Provided PINNED_MNC '${PINNED_MNC}' is not a valid MNC!\n    Currently only two-digit MNCs are supported.${FMT_RESET}\n"
+    echo "\n${FMT_RED}ERROR: Provided PINNED_MNC '${PINNED_MNC}' is not a valid MNC!\n"
     exit_wrapper 1
+  fi
+
+  if [ "${#EPDG_MNC}" -eq 2 ]; then
+    EPDG_MNC_3DIGIT="0${EPDG_MNC}"
+  else
+    EPDG_MNC_3DIGIT="${EPDG_MNC}"
   fi
 }
 
@@ -145,13 +151,18 @@ query_epdg_ip() {
   if [ -z ${EPDG_IP+x} ] || [ -z "${EPDG_IP}" ]; then
     # Query ePDG IP from DNS.
     echo "\n${FMT_CYAN}Querying ePDG IPs from DNS...${FMT_RESET}"
-    local EPDG_DNS_NAME="epdg.epc.mnc0${EPDG_MNC}.mcc${EPDG_MCC}.pub.3gppnetwork.org"
-    local EPDG_IP_LIST=$(dig +short "${EPDG_DNS_NAME}" | grep -v ";; ")
-    export EPDG_IP=$(echo "${EPDG_IP_LIST}" | head -n 1)
+    local EPDG_DNS_NAME="epdg.epc.mnc${EPDG_MNC_3DIGIT}.mcc${EPDG_MCC}.pub.3gppnetwork.org"
+    # Query the ePDG DNS and filter out comments and domain names from CNAME records.
+    local EPDG_IP_LIST
+    EPDG_IP_LIST=$(dig +short "${EPDG_DNS_NAME}" "${DNS_RECORD_TYPE}" | grep -v ";; " | grep -v '\.$')
+    EPDG_IP=$(echo "${EPDG_IP_LIST}" | head -n 1)
+    export EPDG_IP
+
     if [ -z "${EPDG_IP}" ] || [ "${EPDG_IP}" = "127.0.0.1" ]; then
       echo "${FMT_RED}  ERROR: No ePDG IPs found for ${EPDG_DNS_NAME}${FMT_RESET}"
       exit_wrapper 3
     fi
+
     echo "  ePDG IPs for '${EPDG_DNS_NAME}':"
     echo "${FMT_GREEN}    ${EPDG_IP}${FMT_RESET}"
     echo "${EPDG_IP_LIST}" | tail -n +2 | sed -e 's/^/    /'
@@ -170,7 +181,7 @@ update_strongswan_config_templates() {
   echo "\n${FMT_CYAN}Writing parameters to strongSwan config file...${FMT_RESET}"
   sed -i -e "s/###IMSI###/${EPDG_IMSI}/g" \
     -e "s/###MCC###/${EPDG_MCC}/g" \
-    -e "s/###MNC###/${EPDG_MNC}/g" \
+    -e "s/###MNC_3DIGIT###/${EPDG_MNC_3DIGIT}/g" \
     -e "s/###LOCAL_IP###/${OWN_DOCKER_IP}/g" \
     -e "s/###EPDG_IP###/${EPDG_IP}/g" \
     /usr/local/etc/swanctl/conf.d/epdg.conf
@@ -344,7 +355,8 @@ start_strongswan_daemon() {
   fi
 
   echo -n "  Loading connection configurations... "
-  local SWAN_LOAD_CONNS=$(swanctl --load-conns)
+  local SWAN_LOAD_CONNS
+  SWAN_LOAD_CONNS=$(swanctl --load-conns)
   if echo "${SWAN_LOAD_CONNS}" | grep -q "successfully loaded 1 connections"; then
     echo "${FMT_GREEN}OK${FMT_RESET}"
   else
@@ -525,6 +537,14 @@ START_TS=$(date -In | sed -e 's/://g' -e 's/,/_/g' -e 's/+0000/Z/')
 CURRENT_DAY=$(date -Id)
 export CONTAINER_START_TS="${START_TS}"
 
+if [ ! -z ${USE_IPV6_AAAA_RECORDS+x} ]; then
+  DNS_RECORD_TYPE="AAAA"
+  echo "\n${FMT_YELLOW}Using IPv6 DNS queries for ePDG resolution due to USE_IPV6_AAAA_RECORDS=1${FMT_RESET}"
+else
+  DNS_RECORD_TYPE="A"
+  echo "\nUsing IPv4 DNS queries for ePDG resolution (default)\n  Use USE_IPV6_AAAA_RECORDS=1 to use IPv6 DNS queries instead."
+fi
+
 FMT_RED='\033[1;31m'
 FMT_GREEN='\033[1;32m'
 FMT_YELLOW='\033[1;33m'
@@ -624,6 +644,21 @@ if [ ! -z ${SIP_REGISTER+x} ]; then
   /root/sip-python/run-register-auth.sh
 fi
 
+if [ ! -z ${SIP_HEADER_TESTING+x} ]; then
+  echo "\n...waiting 2 seconds to get TCP source port back"
+  sleep 2
+  /root/sip-python/run-sip-own-uri-options.sh
+  echo "\n...waiting 2 seconds to get all packets into pcap"
+  sleep 2
+fi
+
+if [ ! -z ${STOP_AFTER_DEFAULT_SCRIPTS+x} ]; then
+  echo "\n${FMT_CYAN}STOP_AFTER_DEFAULT_SCRIPTS is set, stopping container after default scripts${FMT_RESET}"
+  stop_strongswan
+  stop_tcpdump
+  trap - TERM INT EXIT
+  exit 0
+fi
 
 if [ "$#" -gt 0 ]; then
   echo "\n${FMT_CYAN}Starting user-provided command${FMT_RESET}..."

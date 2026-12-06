@@ -37,7 +37,7 @@ RUN apt-get update && \
 
 # Install packages required for strongSwan setup, operation and manual testing
 RUN apt-get update && \
-  apt-get install -y net-tools dnsutils iproute2 telnet iputils-ping tcpdump nano jq && \
+  apt-get install -y net-tools dnsutils iproute2 telnet iputils-ping tcpdump nano jq tmux && \
   apt-get clean
 
 VOLUME /root/epdg-logs

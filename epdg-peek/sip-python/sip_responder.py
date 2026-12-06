@@ -180,6 +180,7 @@ def run_tcp_server(args):
     inet_family = socket.AF_INET6 if ":" in args.bind_addr else socket.AF_INET
     tcp_sock = socket.socket(inet_family, socket.SOCK_STREAM)
     tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
     bind_host = args.bind_addr if args.bind_addr != "::" else ""
     tcp_sock.bind((bind_host, args.port))
     tcp_sock.listen(5)
@@ -251,6 +252,8 @@ def run_udp_server(args):
 
 
 def main():
+    print(f"\n[i] {log_timestamp()} Starting sip-responder")
+
     parser = argparse.ArgumentParser(description="Minimal SIP server over TCP")
     parser.add_argument("--port", type=int, nargs="?", default=5060,
                         help="TCP port to listen on (default: 5060). Ignored when auth file used.")

@@ -25,215 +25,92 @@
 #
 
 import argparse
-
-from pySim.legacy.ts_31_102 import EF_USIM_ADF_map
-from pySim.legacy.ts_31_103 import EF_ISIM_ADF_map
-
-from pySim.commands import SimCardCommands
-from pySim.transport import init_reader, argparse_add_reader_args
-from pySim.exceptions import SwMatchError
-from pySim.legacy.cards import card_detect, SimCard, UsimCard, IsimCard
-
-from pathlib import Path
 import logging
+
+from pySim.cards import card_detect
+from pySim.commands import SimCardCommands
 from pySim.log import PySimLogger
+from pySim.transport import argparse_add_reader_args, init_reader
+from pySim.legacy.utils import dec_msisdn
+from pySim.utils import dec_imsi
 
-log = PySimLogger.get(Path(__file__).stem)
-
-option_parser = argparse.ArgumentParser(description='Legacy tool for reading some parts of a SIM card',
-                                        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+option_parser = argparse.ArgumentParser(
+    description='Read IMSI information from a SIM card',
+    formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 argparse_add_reader_args(option_parser)
+
+# MCCs whose national numbering plans use three-digit MNCs.
+THREE_DIGIT_MNC_MCCS = {
+    '302',  # Canada
+    '310', '311', '312', '313', '314', '315', '316',  # United States
+    '330',  # Puerto Rico
+    '334',  # Mexico
+    '338',  # Jamaica
+    '342', '344', '346', '348', '350', '352', '354', '356',
+    '358', '360', '365', '366', '376',  # Caribbean
+}
 
 
 def parse_mcc_mnc(imsi: str) -> dict:
-    """Parse MCC and MNC from IMSI.
-
-    IMSI format: MCC(3 digits) + MNC(2-3 digits) + MSIN(remaining digits)
-    Most commonly: MCC(3) + MNC(2) + MSIN(10) = 15 digits
-
-    Args:
-        imsi: IMSI string (typically 15 digits)
-
-    Returns:
-        Dictionary with 'mcc', 'mnc', and 'msin' keys
-    """
+    """Split an IMSI into MCC, MNC, and MSIN."""
     if not imsi or len(imsi) < 5:
         return None
 
-    # MCC is always 3 digits
     mcc = imsi[:3]
-
-    # MNC is typically 2 digits, but can be 3
-    # Standard approach: try 2 digits first, default to 2 if ambiguous
-    # Most common case is 2-digit MNC
-    mnc = imsi[3:5]
-    msin = imsi[5:]
-
+    mnc_length = 3 if mcc in THREE_DIGIT_MNC_MCCS else 2
+    msin_offset = 3 + mnc_length
+    mnc = imsi[3:msin_offset]
+    msin = imsi[msin_offset:]
     return {'mcc': mcc, 'mnc': mnc, 'msin': msin}
 
 
-def select_app(adf: str, card: SimCard):
-    """Select application by its AID"""
-    sw = 0
-    try:
-        if card._scc.cla_byte == "00":
-            data, sw = card.select_adf_by_aid(adf)
-    except SwMatchError as e:
-        if e.sw_actual == "6a82":
-            # If we can't select the file because it does not exist, we just remain silent since it means
-            # that this card just does not have an USIM application installed, which is not an error.
-            pass
-        else:
-            print("ADF." + adf + ": Can't select application -- " + str(e))
-    except Exception as e:
-        print("ADF." + adf + ": Can't select application -- " + str(e))
-
-    return sw
-
-
 if __name__ == '__main__':
-
-    # Parse options
     opts = option_parser.parse_args()
-
-    # Setup logger
     PySimLogger.setup(print, {logging.WARN: "\033[33m"})
 
-    # Init card reader driver
     sl = init_reader(opts)
+    try:
+        sl.wait_for_card(timeout=5)
+        scc = SimCardCommands(transport=sl)
+        card = card_detect(scc)
+        if card is None:
+            print("Failed to detect a SIM card")
+            raise SystemExit(1)
 
-    # Create command layer
-    scc = SimCardCommands(transport=sl)
+        print("Card type: %s" % card.name)
+        card.read_aids()
+        msisdn = None
+        msisdn_path = ["3f00", "7f10", "6f40"]
+        if card.file_exists(msisdn_path):
+            msisdn_data, msisdn_sw = scc.read_record(msisdn_path, 1)
+            if msisdn_sw == '9000':
+                msisdn_info = dec_msisdn(msisdn_data)
+                if msisdn_info and msisdn_info[2]:
+                    msisdn = msisdn_info[2]
 
-    # Wait for SIM card
-    sl.wait_for_card(timeout=5)
+        if card.adf_present("usim"):
+            _, sw = card.select_adf_by_aid("usim")
+            if sw != '9000':
+                print("Failed to select USIM application, response code = %s" % sw)
+                raise SystemExit(1)
 
-    # Assuming UICC SIM
-    scc.cla_byte = "00"
-    scc.sel_ctrl = "0004"
+        data, sw = scc.read_binary("6f07")
+        res = dec_imsi(data) if sw == '9000' else None
+    finally:
+        sl.disconnect()
 
-    # Testing for Classic SIM or UICC
-    (res, sw) = sl.send_apdu(scc.cla_byte + "a4" + scc.sel_ctrl + "02" + "3f00" + "00")
-    if sw == '6e00':
-        # Just a Classic SIM
-        scc.cla_byte = "a0"
-        scc.sel_ctrl = "0000"
-
-    # Read the card
-    print("Reading ...")
-
-    # Initialize Card object by auto detecting the card
-    card = card_detect("auto", scc) or SimCard(scc)
-
-    # EF.IMSI
-    (res, sw) = card.read_imsi()
     if sw == '9000':
         print("IMSI: %s" % (res,))
-        # Parse MCC and MNC from IMSI
         imsi_parsed = parse_mcc_mnc(res)
         if imsi_parsed:
             print("  MCC: %s" % (imsi_parsed['mcc'],))
             print("  MNC: %s" % (imsi_parsed['mnc'],))
             print("  MSIN: %s" % (imsi_parsed['msin'],))
+        if msisdn:
+            print("MSISDN: %s" % msisdn)
+        else:
+            print("No MSISDN available")
     else:
         print("Failed to read IMSI, response code = %s" % (sw,))
 
-    # EF.SPN
-    try:
-        (res, sw) = card.read_spn()
-        if sw == '9000':
-            print("SPN: %s" % (res[0] or "Not available"))
-        else:
-            print("Failed to read SPN, response code = %s" % (sw,))
-    except Exception as e:
-        print("Failed to read SPN, response code = %s" % (str(e),))
-
-    # EF.MSISDN
-    try:
-        (res, sw) = card.read_msisdn()
-        if sw == '9000':
-            # (npi, ton, msisdn) = res
-            if res is not None:
-                print("MSISDN (NPI=%d ToN=%d): %s" % res)
-            else:
-                print("No MSISDN available")
-        else:
-            print("Can't read MSISDN, response code = %s" % (sw,))
-    except Exception as e:
-        print("Can't read file for MSISDN -- " + str(e))
-
-    # Check whether we have th AID of USIM, if so select it by its AID
-    # EF.UST - File Id in ADF USIM : 6f38
-    sw = select_app("USIM", card)
-    if sw == '9000':
-        # Select USIM profile
-        usim_card = UsimCard(scc)
-
-        # EF.ePDGSelection - ePDG Selection Information
-        try:
-            if usim_card.file_exists(EF_USIM_ADF_map['ePDGSelection']):
-                (res, sw) = usim_card.read_ePDGSelection()
-                if sw == '9000':
-                    print("ePDGSelection:\n%s" % (res,))
-                else:
-                    print("Failed to read ePDGSelection, response code = %s" % (sw,))
-        except Exception as e:
-            print("Can't read file for ePDGSelection -- " + str(e))
-
-    # Select ISIM application by its AID
-    sw = select_app("ISIM", card)
-    if sw == '9000':
-        # Select USIM profile
-        isim_card = IsimCard(scc)
-
-        # EF.P-CSCF - P-CSCF Address
-        try:
-            if isim_card.file_exists(EF_ISIM_ADF_map['PCSCF']):
-                res = isim_card.read_pcscf()
-                print("P-CSCF:\n%s" %
-                      (len(res) and res or '\tNot available\n',))
-        except Exception as e:
-            print("Can't read file for P-CSCF -- " + str(e))
-
-        # EF.DOMAIN - Home Network Domain Name e.g. ims.mncXXX.mccXXX.3gppnetwork.org
-        try:
-            if isim_card.file_exists(EF_ISIM_ADF_map['DOMAIN']):
-                (res, sw) = isim_card.read_domain()
-                if sw == '9000':
-                    print("Home Network Domain Name: %s" %
-                          (len(res) and res or 'Not available',))
-                else:
-                    print(
-                        "Failed to read Home Network Domain Name, response code = %s" % (sw,))
-        except Exception as e:
-            print("Can't read file for Home Network Domain Name -- " + str(e))
-
-        # EF.IMPI - IMS private user identity
-        try:
-            if isim_card.file_exists(EF_ISIM_ADF_map['IMPI']):
-                (res, sw) = isim_card.read_impi()
-                if sw == '9000':
-                    print("IMS private user identity: %s" %
-                          (len(res) and res or 'Not available',))
-                else:
-                    print(
-                        "Failed to read IMS private user identity, response code = %s" % (sw,))
-        except Exception as e:
-            print("Can't read file for IMS private user identity -- " + str(e))
-
-        # EF.IMPU - IMS public user identity
-        try:
-            if isim_card.file_exists(EF_ISIM_ADF_map['IMPU']):
-                res = isim_card.read_impu()
-                print("IMS public user identity:\n%s" %
-                      (len(res) and res or '\tNot available\n',))
-        except Exception as e:
-            print("Can't read file for IMS public user identity -- " + str(e))
-
-    # Attempt to avoid the error on closing pcsc device on exit
-    if sl:
-        sl.disconnect()
-        sl = None
-
-    # Done for this card and maybe for everything ?
     print("Done !\n")

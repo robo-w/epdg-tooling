@@ -12,7 +12,7 @@ import time
 from auth_state_util import load_auth_state, save_auth_state
 from epdg_definitions import ENV_AUTH_STATE_FILE, ENV_P_CSCF_IP, ENV_OWN_IP, ENV_IMSI, ENV_MCC, ENV_MNC
 from sip_utils import SipTarget, create_contact_header, build_sip_target_from_auth_state, send_request, \
-    parse_sip_message, FIXED_IMEI
+    get_sip_header, FIXED_IMEI
 
 built_invite_lines = None
 
@@ -73,7 +73,7 @@ def build_sip_request(sip_target: SipTarget, args: argparse.Namespace, auth_stat
         f"P-Access-Network-Info: IEEE-802.11;i-wlan-node-id={secrets.token_hex(6)}",
         f"Session-ID: {secrets.token_hex(16)}",
         f"X-Fairy-Magic: {secrets.token_hex(7)};{secrets.token_urlsafe(31)};{secrets.token_hex(3)}",
-        f"Cellular-Network-Info: 3GPP-GERAN;cgi-3gpp=99999{secrets.token_hex(4)};cell-info-age=42",
+        f"Cellular-Network-Info: 3GPP-GERAN;cgi-3gpp=99999{secrets.token_hex(4)};cell-info-age=31",
     ]
 
     server_verify_content = auth_state.get("ipsec-server", {}).get("full-content")
@@ -113,7 +113,7 @@ def build_cancel_request() -> bytes:
             cancel_lines[i] = cancel_lines[i].replace("INVITE", "CANCEL", 1)
             break
     cancel_lines = [line for line in cancel_lines if
-                    not line.split(":")[0].lower() in ["content-length", "content-type", "x-unicorn-magic",
+                    not line.split(":")[0].lower() in ["content-length", "content-type", "x-fairy-magic",
                                                        "session-id", "p-access-network-info", "p-early-media", "accept",
                                                        "contact"]]
 
@@ -124,8 +124,168 @@ def build_cancel_request() -> bytes:
     return "\r\n".join(cancel_lines).encode("utf-8")
 
 
+
+def split_sip_header_values(value: str) -> list[str]:
+    values = []
+    start = 0
+    angle_depth = 0
+    in_quotes = False
+    escaped = False
+    for index, char in enumerate(value):
+        if escaped:
+            escaped = False
+        elif char == "\\" and in_quotes:
+            escaped = True
+        elif char == '"':
+            in_quotes = not in_quotes
+        elif not in_quotes and char == "<":
+            angle_depth += 1
+        elif not in_quotes and char == ">":
+            angle_depth -= 1
+        elif not in_quotes and angle_depth == 0 and char == ",":
+            values.append(value[start:index].strip())
+            start = index + 1
+    values.append(value[start:].strip())
+    return [entry for entry in values if entry]
+
+
+def get_sip_header_values(message: str, header_name: str) -> list[str]:
+    values = []
+    current_is_match = False
+    header_name = header_name.lower()
+    for line in message.splitlines():
+        if not line.strip():
+            break
+        if line.startswith((" ", "\t")):
+            if current_is_match and values:
+                values[-1] += " " + line.strip()
+            continue
+        if ":" not in line:
+            current_is_match = False
+            continue
+        name, value = line.split(":", 1)
+        current_is_match = name.strip().lower() == header_name
+        if current_is_match:
+            values.append(value.strip())
+    return values
+
+
+def uri_from_address(value: str | None) -> str | None:
+    if not value:
+        return None
+    start = value.find("<")
+    end = value.find(">", start + 1)
+    if start >= 0 and end > start:
+        return value[start + 1:end].strip()
+    return value.strip()
+
+
+def build_auto_prack_handler(invite_request: bytes, target: SipTarget, args: argparse.Namespace):
+    """Create PRACK requests for reliable provisional responses to this INVITE."""
+    invite_text = invite_request.decode("utf-8", errors="replace")
+    request_line = invite_text.splitlines()[0].split()
+    if len(request_line) < 3:
+        raise ValueError("Cannot build PRACK: malformed INVITE request line")
+    invite_cseq = get_sip_header(invite_text, "CSeq")
+    if invite_cseq is None:
+        raise ValueError("Cannot build PRACK: INVITE has no CSeq header")
+    cseq_parts = invite_cseq.split()
+    if len(cseq_parts) != 2 or cseq_parts[1].upper() != "INVITE" or not cseq_parts[0].isdigit():
+        raise ValueError(f"Cannot build PRACK: invalid INVITE CSeq '{invite_cseq}'")
+
+    invite_sequence = int(cseq_parts[0])
+    next_prack_sequence = invite_sequence + 1
+    invite_headers = {
+        "from": get_sip_header(invite_text, "From"),
+        "call_id": get_sip_header(invite_text, "Call-ID"),
+        "security_verify": get_sip_header(invite_text, "Security-Verify"),
+        "access_network_info": get_sip_header(invite_text, "P-Access-Network-Info"),
+    }
+    if not invite_headers["from"] or not invite_headers["call_id"]:
+        raise ValueError("Cannot build PRACK: INVITE is missing From or Call-ID")
+
+    own_ip = args.own_ip
+    if ":" in own_ip:
+        own_ip = f"[{own_ip}]"
+    pracks = {}
+
+    def handle_response(response: bytes) -> bytes | None:
+        nonlocal next_prack_sequence
+        response_text = response.decode("utf-8", errors="replace")
+        response_lines = response_text.splitlines()
+        if not response_lines:
+            return None
+        status_parts = response_lines[0].split()
+        if len(status_parts) < 2 or status_parts[0] != "SIP/2.0":
+            return None
+        try:
+            status_code = int(status_parts[1])
+        except ValueError:
+            return None
+        if not 101 <= status_code < 200:
+            return None
+
+        response_cseq = get_sip_header(response_text, "CSeq")
+        if (
+                response_cseq is None
+                or " ".join(response_cseq.split()).lower() != " ".join(invite_cseq.split()).lower()
+        ):
+            return None
+
+        require_values = get_sip_header_values(response_text, "Require")
+        require_tokens = {
+            token.strip().lower()
+            for value in require_values
+            for token in value.split(",")
+        }
+        if "100rel" not in require_tokens:
+            return None
+        rseq = get_sip_header(response_text, "RSeq")
+        to_header = get_sip_header(response_text, "To")
+        if not rseq or not rseq.isdigit() or not to_header or not re.search(r";\s*tag\s*=", to_header, re.IGNORECASE):
+            return None
+        if not 1 <= int(rseq) <= 2147483647:
+            return None
+
+        cache_key = (to_header, rseq)
+        if cache_key in pracks:
+            return pracks[cache_key]
+
+        request_uri = uri_from_address(get_sip_header(response_text, "Contact")) or request_line[1]
+        record_routes = [
+            route
+            for value in get_sip_header_values(response_text, "Record-Route")
+            for route in split_sip_header_values(value)
+        ]
+        route_set = list(reversed(record_routes))
+
+        lines = [
+            f"PRACK {request_uri} SIP/2.0",
+            f"Via: SIP/2.0/{target.transport.upper()} {own_ip}:{target.own_server_port};branch=z9hG4bK{secrets.token_hex(8)};rport",
+            "Max-Forwards: 70",
+            f"From: {invite_headers['from']}",
+            f"To: {to_header}",
+            f"Call-ID: {invite_headers['call_id']}",
+            f"CSeq: {next_prack_sequence} PRACK",
+            f"RAck: {rseq} {invite_sequence} INVITE",
+        ]
+        lines.extend(f"Route: {route}" for route in route_set)
+        if invite_headers["security_verify"]:
+            lines.append(f"Security-Verify: {invite_headers['security_verify']}")
+        if invite_headers["access_network_info"]:
+            lines.append(f"P-Access-Network-Info: {invite_headers['access_network_info']}")
+        lines.extend(["Content-Length: 0", "", ""])
+
+        prack = "\r\n".join(lines).encode("utf-8")
+        pracks[cache_key] = prack
+        next_prack_sequence += 1
+        return prack
+
+    return handle_response
+
+
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Send a  SIP OPTIONS request.")
+    parser = argparse.ArgumentParser(description="Send SIP OPTIONS or INVITE requests.")
     parser.add_argument("--host", default=os.getenv(ENV_P_CSCF_IP), help="P-CSCF host")
     parser.add_argument("--own-ip", default=os.getenv(ENV_OWN_IP), help="own IP address (for Via header)")
     parser.add_argument("--imsi", default=os.getenv(ENV_IMSI), help="IMS Identity (IMSI)")
@@ -141,6 +301,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--method", choices=["OPTIONS", "INVITE"], default="OPTIONS",
                         help="SIP method to use (default: OPTIONS)")
     parser.add_argument("--large-header", action="store_true", help="Add a large header to the request")
+    parser.add_argument("--auto-prack", action="store_true",
+                        help="Automatically PRACK reliable provisional responses to INVITE")
     parser.add_argument("--expected-responses", type=int, default=-1,
                         help="Number of expected SIP responses (default: 1 for OPTIONS, 3 for INVITE)")
     parser.add_argument("--auth-file", default=os.getenv(ENV_AUTH_STATE_FILE),
@@ -213,9 +375,25 @@ def main() -> int:
             return 6
 
     try:
-        response_messages, unparsed_data = send_request(target, request, effective_timeout,
-                                                        expected_responses=expected_responses,
-                                                        break_on_final_response=break_on_final_response)
+        on_response = None
+        if args.auto_prack and args.method == "INVITE":
+            prack_handler = build_auto_prack_handler(request, target, args)
+
+            def on_response(response: bytes) -> bytes | None:
+                prack = prack_handler(response)
+                if prack:
+                    print(f"\n[>] {log_timestamp()} Sending automatic PRACK:", file=sys.stderr)
+                    print(prack.decode("utf-8"), file=sys.stderr)
+                return prack
+
+        response_messages, unparsed_data = send_request(
+            target,
+            request,
+            effective_timeout,
+            expected_responses=expected_responses,
+            break_on_final_response=break_on_final_response,
+            on_response=on_response,
+        )
     except socket.timeout:
         print("No SIP response received before timeout.", file=sys.stderr)
         print("[!] No SIP response received before timeout.", file=sys.stderr)
@@ -230,10 +408,14 @@ def main() -> int:
         valid_responses = 0
         for i, response_bytes in enumerate(response_messages):
             response_str = response_bytes.decode("utf-8", errors="replace")
-            received_status_lines.append(response_str.splitlines()[0])
             print(response_str)
             if response_str.strip().startswith("SIP/2.0 "):
                 print(f"[<] {log_timestamp()} Got SIP response {i + 1}/{len(response_messages)}:", file=sys.stderr)
+                response_cseq = get_sip_header(response_str, "CSeq")
+                if args.method != "INVITE" or (
+                        response_cseq and " ".join(response_cseq.split()).lower() == f"{args.cseq} invite"
+                ):
+                    received_status_lines.append(response_str.splitlines()[0])
                 print(response_str, file=sys.stderr)
                 valid_responses += 1
             else:

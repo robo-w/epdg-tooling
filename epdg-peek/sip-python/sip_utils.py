@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import base64
 import socket
+import struct
 import sys
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 # Randomly generated IMEI with correct checksum digit for testing.
 FIXED_IMEI = "35010188-123456-3"
@@ -129,17 +130,25 @@ class SipStreamParser:
 
 def get_sip_header(message: str, header_name: str) -> str | None:
     header_name = header_name.lower()
+    header_value = None
 
     for line in message.splitlines():
+        if line.startswith((" ", "\t")):
+            if header_value is not None:
+                header_value += " " + line.strip()
+            continue
+
+        if header_value is not None:
+            return header_value
+
         if ":" not in line:
             continue
 
         name, value = line.split(":", 1)
-
         if name.strip().lower() == header_name:
-            return value.strip()
+            header_value = value.strip()
 
-    return None
+    return header_value
 
 
 def create_contact_header(contact_uri: str, imei: str, sms_support: bool = True) -> str:
@@ -154,8 +163,8 @@ def create_reuse_connection(address, timeout: float | None = None, source_addres
                             all_errors=False) -> socket.socket:
     """
     Drop-in replacement for socket.create_connection(), identical in
-    behavior except that SO_REUSEADDR is set on the socket before
-    bind()/connect().
+    behavior except that SO_REUSEADDR and SO_REUSEPORT are set on the socket
+    before bind()/connect().
     """
     host, port = address
     exceptions = []
@@ -164,7 +173,11 @@ def create_reuse_connection(address, timeout: float | None = None, source_addres
         sock = None
         try:
             sock = socket.socket(af, socktype, proto)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # THIS LINE was added
+            # These 3 options were added:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            # Force RST on close
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             if timeout is not None:
                 sock.settimeout(timeout)
             if source_address is not None:
@@ -193,61 +206,101 @@ def create_reuse_connection(address, timeout: float | None = None, source_addres
         raise OSError("getaddrinfo returns an empty list")
 
 
-def send_request(target: SipTarget, request: bytes, timeout: float | None, expected_responses: int = 1,
-                 break_on_final_response: bool = False) -> tuple[list[bytes], bytes]:
+def send_request(
+        target: SipTarget,
+        request: bytes,
+        timeout: float | None,
+        expected_responses: int = 1,
+        break_on_final_response: bool = False,
+        on_response: Callable[[bytes], bytes | None] | None = None,
+) -> tuple[list[bytes], bytes]:
     address_family = socket.AF_INET6 if ":" in target.host else socket.AF_INET
+    request_text = request.decode("ascii", errors="replace")
+    request_cseq = get_sip_header(request_text, "CSeq")
+
+    def is_primary_response(sip_message: bytes) -> bool:
+        if request_cseq is None:
+            return True
+        response_cseq = get_sip_header(sip_message.decode("ascii", errors="replace"), "CSeq")
+        return (
+                response_cseq is not None
+                and " ".join(response_cseq.split()).lower() == " ".join(request_cseq.split()).lower()
+        )
+
+    def is_final_response(sip_message: bytes) -> bool:
+        if not is_primary_response(sip_message):
+            return False
+        status_line = sip_message.partition(b"\r\n")[0].decode("ascii", errors="replace")
+        parts = status_line.split()
+        return len(parts) >= 2 and parts[0] == "SIP/2.0" and parts[1].isdigit() and int(parts[1]) >= 200
 
     if target.transport == "tcp":
         with create_reuse_connection((target.host, target.server_port), source_address=("", target.client_port),
                                      timeout=timeout) as tcp_socket:
             tcp_socket.sendall(request)
             response_parser = SipStreamParser()
+            response_messages = []
+            primary_response_count = 0
             while True:
                 try:
                     chunk_resp = tcp_socket.recv(16000)
-                    if not chunk_resp:
-                        break
-                    received_messages = response_parser.feed(chunk_resp)
-
-                    if expected_responses > 0 and received_messages >= expected_responses:
-                        print(
-                            f"Received {received_messages} SIP responses, expected {expected_responses}. Stop reading from stream.",
-                            file=sys.stderr)
-                        break
-
-                    if break_on_final_response:
-                        try:
-                            status_codes = [int(msg.decode(errors="replace").splitlines()[0].split(" ")[1]) for msg in
-                                            response_parser.peek_messages()]
-                            if any(code >= 200 for code in status_codes):
-                                print(f"Received a final SIP response, stopping to wait for more messages.",
-                                      file=sys.stderr)
-                                break
-                        except Exception as e:
-                            print(
-                                f"Failed to parse status codes from received messages: {e}. Continuing to read from stream.",
-                                file=sys.stderr)
-
                 except socket.timeout:
                     print("Socket timeout while waiting for response.", file=sys.stderr)
                     break
 
-            return response_parser.peek_messages(), response_parser.get_unparsed_data()
+                if not chunk_resp:
+                    break
+                response_parser.feed(chunk_resp)
+                received_messages = response_parser.consume_messages()
+
+                for response in received_messages:
+                    response_messages.append(response)
+                    if is_primary_response(response):
+                        primary_response_count += 1
+                    if on_response:
+                        followup_request = on_response(response)
+                        if followup_request:
+                            tcp_socket.sendall(followup_request)
+
+                if 0 < expected_responses <= primary_response_count:
+                    print(
+                        f"Received {primary_response_count} SIP responses, expected {expected_responses}. Stop reading from stream.",
+                        file=sys.stderr)
+                    break
+
+                if break_on_final_response and any(is_final_response(msg) for msg in response_messages):
+                    print("Received a final SIP response, stopping to wait for more messages.", file=sys.stderr)
+                    break
+
+            return response_messages, response_parser.get_unparsed_data()
     else:
         with socket.socket(address_family, socket.SOCK_DGRAM) as udp_socket:
             udp_socket.settimeout(timeout)
             udp_socket.sendto(request, (target.host, target.server_port))
 
             response_parser = SipStreamParser()
-            received_responses = 0
-            while expected_responses <= 0 or received_responses < expected_responses:
+            response_messages = []
+            primary_response_count = 0
+            while expected_responses <= 0 or primary_response_count < expected_responses:
                 response, _ = udp_socket.recvfrom(16000)
                 if not response:
                     break
 
-                received_responses = response_parser.feed(response)
+                response_parser.feed(response)
+                received_messages = response_parser.consume_messages()
+                for message in received_messages:
+                    response_messages.append(message)
+                    if is_primary_response(message):
+                        primary_response_count += 1
+                    if on_response:
+                        followup_request = on_response(message)
+                        if followup_request:
+                            udp_socket.sendto(followup_request, (target.host, target.server_port))
 
-            return response_parser.peek_messages(), response_parser.get_unparsed_data()
+                if break_on_final_response and any(is_final_response(msg) for msg in response_messages):
+                    break
+
+            return response_messages, response_parser.get_unparsed_data()
 
 
 def build_sip_target_from_auth_state(auth_state: dict, host: str, transport: str = "tcp") -> SipTarget:

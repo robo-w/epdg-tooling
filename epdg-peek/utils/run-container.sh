@@ -3,15 +3,20 @@
 IMAGE_NAME="ghcr.io/robo-w/epdg-peek:latest"
 CONTAINER_NAME_PREFIX="epdg-tester-0"
 
-# Add your VID/PID of a PC/SC card reader here, if different.
-CARD_READER_VID_PID="058f:9540"
-
 if [ -z "${CARD_READER_INDEX}" ] || [[ ! "${CARD_READER_INDEX}" =~ ^[1-8]$ ]]; then
   echo "Using default card reader index '1'."
   CARD_READER_INDEX=1
 fi
 
-CONTAINER_NAME="${CONTAINER_NAME_PREFIX}${CARD_READER_INDEX}"
+if [ -z "${CARD_READER_VID_PID}" ] || [[ ! "${CARD_READER_VID_PID}" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$ ]]; then
+  echo "Using default card reader VID:PID '058f:9540' (AU9540 Smartcard Reader)."
+  CARD_READER_VID_PID="058f:9540"
+else
+  echo "Using custom card reader VID:PID '${CARD_READER_VID_PID}'."
+fi
+
+CONTAINER_NAME="${CONTAINER_NAME_PREFIX}${CARD_READER_INDEX}-${RANDOM}"
+
 
 # Search for matching AU9540 Smartcard Reader
 SELECTED_CARD_READER=$(lsusb -d ${CARD_READER_VID_PID} | \
