@@ -42,12 +42,8 @@ RUN apt-get update && \
 
 VOLUME /root/epdg-logs
 
-COPY --chown=root:root --chmod=0644 strongswan-config/charon-logging.conf /usr/local/etc/strongswan.d/charon-logging.conf
-COPY --chown=root:root --chmod=0644 strongswan-config/save-keys.conf /usr/local/etc/strongswan.d/charon/save-keys.conf
-COPY --chown=root:root --chmod=0644 strongswan-config/p-cscf.conf /usr/local/etc/strongswan.d/charon/p-cscf.conf
-COPY --chown=root:root --chmod=0644 strongswan-config/osmo-epdg.conf /usr/local/etc/strongswan.d/charon/osmo-epdg.conf
-COPY --chown=root:root --chmod=0644 strongswan-config/charon-disable-virt-ips.conf /usr/local/etc/strongswan.d/charon-disable-virt-ips.conf
-COPY --chown=root:root --chmod=0644 strongswan-config/epdg-template.conf /usr/local/etc/swanctl/conf.d/epdg.conf
+COPY --chown=root:root --chmod=0644 strongswan-config/*.conf /usr/local/etc/strongswan.d/
+COPY --chown=root:root --chmod=0644 swanctl-conf/*.conf /usr/local/etc/swanctl/conf.d/
 
 COPY --chown=root:root --chmod=0755 pySim-readIMSI.py /root/pysim/pySim-readIMSI.py
 COPY --chown=root:root --chmod=0755 docker-entrypoint.sh /docker-entrypoint.sh
