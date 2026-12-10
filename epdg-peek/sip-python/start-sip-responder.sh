@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/dash
 
 FMT_CYAN='\033[1;36m'
 FMT_RESET='\033[0m'

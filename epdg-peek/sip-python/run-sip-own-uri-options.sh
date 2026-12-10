@@ -59,6 +59,10 @@ fi
 
 echo "\n${FMT_CYAN}Testing SIP OPTIONS to own URI '${OWN_URI}'...${FMT_RESET}"
 echo -n "  Sending OPTIONS request... "
+SENDER_LOG_SIZE=0
+if [ -f "${SENDER_LOG_FILE}" ]; then
+  SENDER_LOG_SIZE=$(wc -c < "${SENDER_LOG_FILE}")
+fi
 SENDER_STATUS=success
 if SENDER_RESPONSE=$(${NETNS_PREFIX} python3 /root/sip-python/sip_sender.py \
     --target "${OWN_URI}" \
@@ -111,6 +115,51 @@ if [ "${OPTIONS_REQUEST_FORWARDED}" = "request_forwarded_to_target" ]; then
     NOTHING_TO_SEE_RESULT="filtered"
   fi
 
+  # Check whether the User-Agent header was forwarded from sender to responder
+  if [ -r "${RESPONDER_LOG_FILE}" ] &&
+    tail -c "+$((RESPONDER_LOG_SIZE + 1))" "${RESPONDER_LOG_FILE}" |
+      grep -Eiq '^[[:space:]]*User-Agent: PythonSipSender/38.0'; then
+    echo "  ${FMT_YELLOW}User-Agent header was forwarded to remote party!${FMT_RESET}"
+    USER_AGENT_REQUEST_FORWARDED="exposed"
+  else
+    USER_AGENT_REQUEST_FORWARDED="filtered"
+  fi
+
+  # Check whether the User-Agent header was forwarded from responder to requester
+  if printf '%s\n' "${SENDER_RESPONSE}" | grep -Eiq '^[[:space:]]*User-Agent: ChattyCuckoo/9.3'; then
+    echo "  ${FMT_YELLOW}User-Agent header of the remote party was forwarded in the response!${FMT_RESET}"
+    USER_AGENT_RESPONSE_FORWARDED="exposed"
+  else
+    USER_AGENT_RESPONSE_FORWARDED="filtered"
+  fi
+
+  # Check whether the Server header was forwarded from responder to sender
+  if printf '%s\n' "${SENDER_RESPONSE}" | grep -Eiq '^[[:space:]]*Server: ChattyCuckoo/5.1'; then
+    echo "  ${FMT_YELLOW}Server header of the remote party was forwarded in the response!${FMT_RESET}"
+    SERVER_RESPONSE_FORWARDED="exposed"
+  else
+    SERVER_RESPONSE_FORWARDED="filtered"
+  fi
+
+  # Check whether the Session-ID received by the responder matches the sender's value
+  SENDER_SESSION_ID=""
+  RESPONDER_SESSION_ID=""
+  if [ -r "${SENDER_LOG_FILE}" ]; then
+    SENDER_SESSION_ID=$(tail -c "+$((SENDER_LOG_SIZE + 1))" "${SENDER_LOG_FILE}" |
+      awk 'tolower($1) == "session-id:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }')
+  fi
+  if [ -r "${RESPONDER_LOG_FILE}" ]; then
+    RESPONDER_SESSION_ID=$(tail -c "+$((RESPONDER_LOG_SIZE + 1))" "${RESPONDER_LOG_FILE}" |
+      awk 'tolower($1) == "session-id:" { sub(/^[^:]*:[[:space:]]*/, ""); sub(/\r$/, ""); print; exit }')
+  fi
+  if [ -n "${SENDER_SESSION_ID}" ] && [ "${SENDER_SESSION_ID}" = "${RESPONDER_SESSION_ID}" ]; then
+    SESSION_ID_REQUEST_FORWARDED="exposed"
+  elif [ -n "${SENDER_SESSION_ID}" ] && [ -n "${RESPONDER_SESSION_ID}" ]; then
+    SESSION_ID_REQUEST_FORWARDED="mismatch"
+  else
+    SESSION_ID_REQUEST_FORWARDED="filtered"
+  fi
+
   # Check whether the Location Information was forwarded from sender to responder
   if [ -r "${RESPONDER_LOG_FILE}" ] &&
     tail -c "+$((RESPONDER_LOG_SIZE + 1))" "${RESPONDER_LOG_FILE}" |
@@ -132,6 +181,10 @@ else
   echo "  ${FMT_GREEN}OPTIONS request was NOT forwarded to the target URI.${FMT_RESET}"
     FAIRY_MAGIC_RESULT="not_applicable"
     NOTHING_TO_SEE_RESULT="not_applicable"
+    USER_AGENT_REQUEST_FORWARDED="not_applicable"
+    USER_AGENT_RESPONSE_FORWARDED="not_applicable"
+    SERVER_RESPONSE_FORWARDED="not_applicable"
+    SESSION_ID_REQUEST_FORWARDED="not_applicable"
     CELL_INFO_REQUEST_FORWARDED="not_applicable"
     CELL_INFO_RESPONSE_FORWARDED="not_applicable"
 fi
@@ -139,6 +192,10 @@ fi
 
 log_to_stats_file "${TC_NAME}" "custom_header_forwarded_in_request" "${FAIRY_MAGIC_RESULT}"
 log_to_stats_file "${TC_NAME}" "custom_header_forwarded_in_response" "${NOTHING_TO_SEE_RESULT}"
+log_to_stats_file "${TC_NAME}" "user_agent_forwarded_in_request" "${USER_AGENT_REQUEST_FORWARDED}"
+log_to_stats_file "${TC_NAME}" "user_agent_forwarded_in_response" "${USER_AGENT_RESPONSE_FORWARDED}"
+log_to_stats_file "${TC_NAME}" "server_header_forwarded_in_response" "${SERVER_RESPONSE_FORWARDED}"
+log_to_stats_file "${TC_NAME}" "session_id_forwarded_in_request" "${SESSION_ID_REQUEST_FORWARDED}"
 log_to_stats_file "${TC_NAME}" "cell_info_location_forwarded_in_request" "${CELL_INFO_REQUEST_FORWARDED}"
 log_to_stats_file "${TC_NAME}" "cell_info_location_forwarded_in_response" "${CELL_INFO_RESPONSE_FORWARDED}"
 

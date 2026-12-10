@@ -58,6 +58,11 @@ send_probing_register() {
       echo "    'P-Debug-Info' header in error response - vendor unknown"
       log_to_stats_file "sip-register-fingerprint-vendor" "P-Debug-Info_header" "found"
     fi
+
+    if echo "${SIP_RESPONSE}" | grep -q "P-NOKIA.Traffica: "; then
+      echo "    'P-NOKIA.Traffica' header in error response looks ${FMT_GREEN}Nokia specific${FMT_RESET}"
+      log_to_stats_file "sip-register-fingerprint-vendor" "NOKIA_Traffica_header" "found"
+    fi
   else
     echo "\n${FMT_RED}No response${FMT_RESET}"
     log_to_stats_file "sip-register-fingerprint" "$1" "request_failed"

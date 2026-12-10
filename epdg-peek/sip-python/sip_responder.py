@@ -106,6 +106,8 @@ def handle_default(received_headers, method) -> str:
 
 def handle_received_sip_message(raw_message: bytes, own_ip: str) -> list[str]:
     method, received_headers, _ = parse_sip_message(raw_message)
+    # Print basic info also to stdout for easier overview of ongoing traffic.
+    print(f"{log_timestamp()} Received SIP {method} message.", file=sys.stdout)
     if method is None:
         print("[!] Failed to parse SIP message, ignoring.", file=sys.stderr)
         return []
@@ -252,7 +254,7 @@ def run_udp_server(args):
 
 
 def main():
-    print(f"\n[i] {log_timestamp()} Starting sip-responder")
+    print(f"\n[i] {log_timestamp()} Starting sip-responder", file=sys.stderr)
 
     parser = argparse.ArgumentParser(description="Minimal SIP server over TCP")
     parser.add_argument("--port", type=int, nargs="?", default=5060,
@@ -303,7 +305,8 @@ def main():
             for t in threads:
                 t.join(timeout=0.5)
     except KeyboardInterrupt:
-        print("\nShutting down.")
+        print("\nKeyboard interrupt received. Shutting down.", file=sys.stdout)
+        print(f"\n[i] {log_timestamp()} Keyboard interrupt received. Shutting down.", file=sys.stderr)
 
 
 if __name__ == "__main__":
