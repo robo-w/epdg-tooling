@@ -43,7 +43,8 @@ RUN apt-get update && \
 VOLUME /root/epdg-logs
 
 COPY --chown=root:root --chmod=0644 strongswan-config/*.conf /usr/local/etc/strongswan.d/
-COPY --chown=root:root --chmod=0644 swanctl-conf/*.conf /usr/local/etc/swanctl/conf.d/
+COPY --chown=root:root --chmod=0644 charon-config/*.conf /usr/local/etc/strongswan.d/charon/
+COPY --chown=root:root --chmod=0644 swanctl-config/*.conf /usr/local/etc/swanctl/conf.d/
 
 COPY --chown=root:root --chmod=0755 pySim-readIMSI.py /root/pysim/pySim-readIMSI.py
 COPY --chown=root:root --chmod=0755 docker-entrypoint.sh /docker-entrypoint.sh
